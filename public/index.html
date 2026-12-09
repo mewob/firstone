@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPS Trace</title>
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#ffffff">
+<style>
+  html, body { margin:0; height:100%; background:#fff; font-family:sans-serif; }
+  canvas { display:block; width:100%; height:100%; background:#fff; }
+  #bar { position:fixed; top:0; left:0; right:0; padding:8px;
+         display:flex; flex-wrap:wrap; gap:8px; align-items:center;
+         background:rgba(255,255,255,.9); }
+  button { padding:8px 14px; font-size:15px; }
+  #info { font-size:13px; color:#444; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <button id="toggle">Bắt đầu</button>
+  <button id="clear">Xóa</button>
+  <span id="info">Chưa ghi</span>
+</div>
+<canvas id="c"></canvas>
+
+<script>
+const STORAGE_KEY = 'gps-trace-v1';
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const info = document.getElementById('info');
+const toggleBtn = document.getElementById('toggle');
+
+// Lộ trình gồm nhiều đoạn. Mỗi lần bấm "Bắt đầu" sẽ mở một đoạn mới,
+// nên khi ghi tiếp sau một thời gian nghỉ sẽ không có đường thẳng nối ngang.
+let segments = [];   // [[{lat, lon}, ...], ...]
+let watchId = null;
+
+// ---------- Lưu / khôi phục ----------
+function save() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(segments));
+  } catch (e) {
+    info.textContent = 'Không lưu được: ' + e.message;
+  }
+}
+
+function load() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return;
+    const data = JSON.parse(raw);
+    if (Array.isArray(data)) segments = data.filter(s => Array.isArray(s) && s.length);
+  } catch (e) {
+    segments = [];
+  }
+}
+
+// ---------- Tính toán ----------
+function allPoints() {
+  return segments.reduce((acc, s) => acc.concat(s), []);
+}
+
+// Đổi lat/lon sang mét quanh một điểm gốc (xấp xỉ phẳng, đủ chính xác cho quãng ngắn)
+function project(p, origin) {
+  const R = 6371000;
+  const x = (p.lon - origin.lon) * Math.PI / 180 * R * Math.cos(origin.lat * Math.PI / 180);
+  const y = (p.lat - origin.lat) * Math.PI / 180 * R;
+  return { x, y: -y }; // đảo y vì canvas hướng xuống
+}
+
+function distanceM(a, b) {
+  const d = project(a, b);
+  return Math.hypot(d.x, d.y);
+}
+
+function totalDistance() {
+  let sum = 0;
+  for (const s of segments) {
+    for (let i = 1; i < s.length; i++) sum += distanceM(s[i], s[i - 1]);
+  }
+  return sum;
+}
+
+function formatDistance(m) {
+  return m >= 1000 ? (m / 1000).toFixed(2) + ' km' : Math.round(m) + ' m';
+}
+
+function updateInfo(extra) {
+  const n = allPoints().length;
+  if (n === 0) { info.textContent = 'Chưa ghi'; return; }
+  info.textContent = `${n} điểm · ${formatDistance(totalDistance())}` + (extra ? ' · ' + extra : '');
+}
+
+// ---------- Vẽ ----------
+function resize() {
+  canvas.width = innerWidth * devicePixelRatio;
+  canvas.height = innerHeight * devicePixelRatio;
+  draw();
+}
+addEventListener('resize', resize);
+
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const all = allPoints();
+  if (all.length === 0) return;
+
+  const origin = all[0];
+  const proj = segments.map(s => s.map(p => project(p, origin)));
+
+  // Khung bao (dùng vòng lặp thay vì Math.min(...) để không lỗi khi có rất nhiều điểm)
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const s of proj) for (const p of s) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  const w = Math.max(maxX - minX, 20), h = Math.max(maxY - minY, 20);
+
+  const margin = 60 * devicePixelRatio;
+  const top = 40 * devicePixelRatio; // chừa chỗ cho thanh nút
+  const availW = canvas.width - 2 * margin;
+  const availH = canvas.height - 2 * margin - top;
+  const scale = Math.min(availW / w, availH / h);
+  const offX = (canvas.width - w * scale) / 2 - minX * scale;
+  const offY = (canvas.height + top - h * scale) / 2 - minY * scale;
+  const T = p => [p.x * scale + offX, p.y * scale + offY];
+
+  ctx.lineWidth = 4 * devicePixelRatio;
+  ctx.lineJoin = ctx.lineCap = 'round';
+  ctx.strokeStyle = '#e53935';
+  for (const s of proj) {
+    if (s.length < 2) continue;
+    ctx.beginPath();
+    s.forEach((p, i) => {
+      const [x, y] = T(p);
+      i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    });
+    ctx.stroke();
+  }
+
+  const dot = (p, color) => {
+    const [x, y] = T(p);
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(x, y, 7 * devicePixelRatio, 0, Math.PI * 2);
+    ctx.fill();
+  };
+  dot(proj[0][0], '#43a047');                     // điểm đầu (xanh)
+  const lastSeg = proj[proj.length - 1];
+  dot(lastSeg[lastSeg.length - 1], '#000');       // điểm hiện tại (đen)
+}
+
+// ---------- GPS ----------
+function onPos(pos) {
+  const { latitude: lat, longitude: lon, accuracy } = pos.coords;
+  if (accuracy > 30) { updateInfo(`GPS yếu ±${Math.round(accuracy)}m`); return; }
+
+  const seg = segments[segments.length - 1];
+  const last = seg[seg.length - 1];
+  if (last && distanceM({ lat, lon }, last) < 2) return; // bỏ nhiễu khi đứng yên
+
+  seg.push({ lat, lon });
+  save();
+  updateInfo(`sai số ±${Math.round(accuracy)}m`);
+  draw();
+}
+
+toggleBtn.onclick = () => {
+  if (watchId === null) {
+    segments.push([]); // mở đoạn mới
+    watchId = navigator.geolocation.watchPosition(
+      onPos,
+      err => info.textContent = 'Lỗi: ' + err.message,
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
+    );
+    toggleBtn.textContent = 'Dừng';
+  } else {
+    navigator.geolocation.clearWatch(watchId);
+    watchId = null;
+    segments = segments.filter(s => s.length); // bỏ đoạn rỗng
+    save();
+    toggleBtn.textContent = 'Ghi tiếp';
+  }
+};
+
+document.getElementById('clear').onclick = () => {
+  if (!confirm('Xóa toàn bộ lộ trình đã lưu?')) return;
+  if (watchId !== null) {
+    navigator.geolocation.clearWatch(watchId);
+    watchId = null;
+    toggleBtn.textContent = 'Bắt đầu';
+  }
+  segments = [];
+  try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
+  updateInfo();
+  draw();
+};
+
+// ---------- Khởi động ----------
+load();
+if (allPoints().length) toggleBtn.textContent = 'Ghi tiếp';
+updateInfo('đã khôi phục');
+resize();
+
+// ---------- Chạy offline: đăng ký service worker ----------
+if ('serviceWorker' in navigator) {
+  addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  });
+}
+</script>
+</body>
+</html>
